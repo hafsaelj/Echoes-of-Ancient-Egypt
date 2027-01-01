@@ -2,3 +2,4 @@ raw_data/
 archive.zip
 *.csv
 echoes_egypt_outputs/
+!hieroglyph_app/examples/examples.csv
