@@ -1,15 +1,23 @@
-import hashlib, io, json, random, time
+import hashlib, io, random, time
 import numpy as np
 import pandas as pd
+import plotly.express as px
 import streamlit as st
 import torch
-from PIL import Image, ImageOps
-from core import HERE, ScratchReLU, load_models, predict, square, to_tensor
+import torch.nn as nn
+from PIL import Image, ImageEnhance, ImageFilter, ImageOps
+from sklearn.metrics import accuracy_score, confusion_matrix, f1_score
+from core import HERE, ScratchLeakyReLU, ScratchReLU, load_models, predict, square, to_tensor
 
 st.set_page_config(page_title="Echoes of Ancient Egypt", page_icon="𓂀", layout="wide")
+st.markdown("""<style>
+.stApp{background:#0d0b08;color:#f3e9cf}
+h1,h2,h3{color:#d4af37!important;font-family:Georgia,serif}
+div[data-testid="stMetric"]{border:1px solid #6b5a22;border-radius:10px;padding:12px;background:#1a1610}
+</style>""", unsafe_allow_html=True)
 state = st.session_state
-state.setdefault("history", {})   # image id -> result, lost on reload
-state.setdefault("current", None)  # (id, crop, true sign or None)
+state.setdefault("history", {})
+state.setdefault("current", None)
 
 @st.cache_resource
 def get_models():
@@ -18,170 +26,233 @@ def get_models():
 models, classes = get_models()
 examples = pd.read_csv(HERE / "examples" / "examples.csv")
 
-def use_example(file):
-    row = examples[examples["file"] == file].iloc[0]
-    crop = Image.open(HERE / "examples" / file).convert("RGB")
-    state.current = (file, crop, row["sign"])
+def load_example(file):
+    return Image.open(HERE / "examples" / file).convert("RGB")
+
+@st.cache_data
+def test_predictions():
+    return {n: [classes[predict(m, load_example(f)).argmax()] for f in examples["file"]]
+            for n, m in models.items()}
+
+HERO = """<svg viewBox="0 0 900 260" width="100%" style="border-radius:16px">
+<defs><linearGradient id="s" x1="0" y1="0" x2="0" y2="1"><stop stop-color="#0b1026"/>
+<stop offset="1" stop-color="#8a5a1e"/></linearGradient></defs>
+<rect width="900" height="260" fill="url(#s)"/><circle cx="690" cy="80" r="42" fill="#f2d675"/>
+<path d="M60 230L250 60L440 230Z" fill="#b8902f"/><path d="M250 60L440 230H300Z" fill="#6e541b"/>
+<path d="M360 230L490 115L620 230Z" fill="#9c7826"/><path d="M490 115L620 230H525Z" fill="#5c4616"/>
+<path d="M0 215Q230 190 470 225T900 205V260H0Z" fill="#2a1f0c"/></svg>"""
+
+def home():
+    hero = HERE / "assets" / "hero.jpg"
+    if hero.exists():
+        banner = ImageOps.fit(Image.open(hero).convert("RGB"), (1600, 500))
+        st.image(banner, use_container_width=True)
+    else:
+        st.markdown(HERO, unsafe_allow_html=True)
+    st.title("Echoes of Ancient Egypt")
+    st.write("Teaching neural networks to recognise Egyptian hieroglyphs, and showing how they see them.")
+    if st.button("Start Exploring", type="primary"):
+        st.switch_page(PAGES[1])
+    for col, label, value in zip(st.columns(3),
+            ["Original images", "Classes", "Selected models"], [982, len(classes), len(models)]):
+        col.metric(label, value)
+    texts = {"MLP": "Reads the image as one long list of pixels.",
+             "CNN": "Learns local shapes with its own convolution blocks.",
+             "VGG16": "Pretrained on ImageNet, then fine-tuned on hieroglyphs."}
+    for col, (name, text) in zip(st.columns(3), texts.items()):
+        col.subheader(name)
+        col.write(text)
 
 def choose_image():
-    source = st.radio("Image", ["Example images", "Upload your own"], horizontal=True)
-    if source == "Example images":
-        st.button("🎲 Random example",
-                  on_click=lambda: use_example(random.choice(list(examples["file"]))))
-        sign = st.selectbox("Or pick a sign", sorted(examples["sign"].unique()))
-        files = list(examples[examples["sign"] == sign]["file"])
-        for start in range(0, len(files), 8):
-            for col, file in zip(st.columns(8), files[start:start + 8]):
-                col.image(str(HERE / "examples" / file), width=80)
-                col.button("Choose", key=file, on_click=use_example, args=(file,))
+    mode = st.radio("Image source", ["Dataset examples", "Upload"], horizontal=True)
+    if mode == "Dataset examples":
+        signs = sorted(examples["sign"].unique())
+        if st.button("🎲 Random example"):
+            row = examples.iloc[random.randrange(len(examples))]
+        else:
+            sign = st.selectbox("Sign", signs)
+            files = list(examples[examples["sign"] == sign]["file"])
+            cols = st.columns(8)
+            row = None
+            for i, f in enumerate(files):
+                cols[i % 8].image(load_example(f), width=80)
+                if cols[i % 8].button("Choose", key=f):
+                    row = examples[examples["file"] == f].iloc[0]
+        if row is not None:
+            img = load_example(row["file"])
+            state.current = (row["file"], img, img, row["sign"])
         return
-    upload = st.file_uploader("One hieroglyph, as large and centred as possible",
-                              type=["png", "jpg", "jpeg"])
-    if not upload:
+    up = st.file_uploader("A photo containing one hieroglyph", type=["png", "jpg", "jpeg"])
+    if not up:
         return
-    data = upload.getvalue()
-    image = ImageOps.exif_transpose(Image.open(io.BytesIO(data))).convert("RGB")
+    data = up.getvalue()
+    original = ImageOps.exif_transpose(Image.open(io.BytesIO(data))).convert("RGB")
     left, right = st.slider("Crop left and right (%)", 0, 100, (0, 100))
     top, bottom = st.slider("Crop top and bottom (%)", 0, 100, (0, 100))
-    w, h = image.size
+    w, h = original.size
     box = (w * left // 100, h * top // 100, w * right // 100, h * bottom // 100)
-    if box[2] - box[0] < 8 or box[3] - box[1] < 8:
-        st.warning("The crop is too small. Widen the sliders.")
+    if min(box[2] - box[0], box[3] - box[1]) < 8:
+        st.warning("The crop is too small.")
         return
-    crop = image.crop(box)
-    st.image(crop, caption="Your crop", width=200)
-    truth = st.selectbox("True sign, if you know it", ["I don't know"] + list(classes))
-    if st.button("Use this image", type="primary"):
-        key = hashlib.sha256(data).hexdigest()
-        state.current = (key, crop, None if truth == "I don't know" else truth)
+    crop = original.crop(box)
+    st.image(crop, caption="Your crop (keep the symbol in the middle)", width=200)
+    truth = st.selectbox("True sign, if you know it", ["Unknown"] + list(classes))
+    if st.button("Analyse", type="primary"):
+        state.current = (hashlib.sha256(data).hexdigest(), original, crop,
+                         None if truth == "Unknown" else truth)
 
-def compare():
-    st.title("Echoes of Ancient Egypt")
-    st.write("Three models read the same hieroglyph. They only know 24 signs, "
-             "so anything else still gets one of those labels.")
-    choose_image()
-    if state.current is None:
-        st.info("Choose an image to see the predictions.")
-        return
-    key, crop, truth = state.current
-    st.divider()
-    first, *cols = st.columns([1, 2, 2, 2])
-    first.image(crop, width=160, caption=f"True sign: {truth or 'unknown'}")
-    result = {"truth": truth}
-    for col, (name, model) in zip(cols, models.items()):
-        probs = predict(model, crop)
-        order = probs.argsort()[::-1][:3]
+def show_predictions(image, truth):
+    result = {}
+    for col, (name, model) in zip(st.columns(3), models.items()):
+        start = time.perf_counter()
+        p = predict(model, image)
+        ms = 1000 * (time.perf_counter() - start)
+        order = p.argsort()[::-1][:3]
         best = classes[order[0]]
         mark = "" if truth is None else (" ✅" if best == truth else " ❌")
         col.subheader(f"{name}: {best}{mark}")
         for i in order:
-            col.progress(float(probs[i]), text=f"{classes[i]}  {probs[i]:.1%}")
-        result[name] = (best, float(probs[order[0]]))
-    if truth is not None:
-        state.history[key] = result   # one entry per image
-    st.caption("A percentage is the model's confidence, not proof that it is right.")
+            col.progress(float(p[i]), text=f"{classes[i]}  {p[i]:.1%}")
+        col.caption(f"Inference time: {ms:.0f} ms")
+        result[name] = (best, float(p[order[0]]))
+    return result
 
-def grid(maps):
-    """First 16 feature maps as one 4 x 4 picture."""
-    tiles = []
-    for m in maps[:16]:
-        m = (m - m.min()) / (m.max() - m.min() + 1e-8)
-        img = Image.fromarray((m.numpy() * 255).astype(np.uint8))
-        tiles.append(ImageOps.expand(img.resize((96, 96), Image.Resampling.NEAREST), 2, 255))
-    sheet = Image.new("L", (400, 400), 255)
-    for i, t in enumerate(tiles):
-        sheet.paste(t, ((i % 4) * 100, (i // 4) * 100))
-    return sheet
+def compare():
+    st.title("Compare the models")
+    choose_image()
+    if state.current is None:
+        st.info("Choose or upload an image to begin.")
+        return
+    key, original, crop, truth = state.current
+    a, b = st.columns(2)
+    a.image(original, caption=f"Original (true sign: {truth or 'unknown'})", width=220)
+    b.image(square(crop).resize((256, 256), Image.Resampling.NEAREST),
+            caption="Preprocessed: padded, 64 × 64", width=220)
+    normal, lab = st.tabs(["Predictions", "Robustness Lab"])
+    with normal:
+        result = show_predictions(crop, truth)
+        state.history[key] = {"truth": truth, "image": crop, **result}
+    with lab:
+        brightness = st.slider("Brightness", 0.3, 1.7, 1.0, 0.05)
+        contrast = st.slider("Contrast", 0.3, 1.7, 1.0, 0.05)
+        blur = st.slider("Blur", 0.0, 3.0, 0.0, 0.1)
+        shift = st.slider("Horizontal shift (% of width)", -30, 30, 0)
+        x = ImageEnhance.Brightness(crop).enhance(brightness)
+        x = ImageEnhance.Contrast(x).enhance(contrast).filter(ImageFilter.GaussianBlur(blur))
+        fill = tuple(int(v) for v in np.median(np.array(crop)[[0, -1]].reshape(-1, 3), axis=0))
+        x = x.transform(x.size, Image.Transform.AFFINE,
+                        (1, 0, -shift * x.width / 100, 0, 1, 0), fillcolor=fill)
+        st.image(x, caption="Modified image", width=220)
+        show_predictions(x, truth)
+        st.caption("Live demonstration on one image. It is not recorded in the history.")
 
-def strip(values, width=128):
-    """A list of numbers drawn as a block of grey pixels."""
-    v = values.numpy().astype(float)
-    v = (v - v.min()) / (v.max() - v.min() + 1e-8)
-    rows = int(np.ceil(len(v) / width))
-    v = np.pad(v, (0, rows * width - len(v))).reshape(rows, width)
-    return Image.fromarray((v * 255).astype(np.uint8)).resize(
-        (width * 4, rows * 4), Image.Resampling.NEAREST)
+@torch.inference_mode()
+def trace(name, model, image):
+    """Real activations, step by step."""
+    x, steps = to_tensor(image), []
+    if name == "MLP":
+        for layer in model.network:
+            x = layer(x)
+            if isinstance(layer, (nn.Flatten, ScratchReLU)):
+                kind = "Flattened pixels" if isinstance(layer, nn.Flatten) else "Hidden layer activations"
+                steps.append((f"{kind}: {x.shape[1]:,} values", x[0].clone()))
+        return steps
+    if name == "VGG16":
+        x = (x - model.imagenet_mean) / model.imagenet_std
+    for layer in model.features:
+        x = layer(x)
+        wanted = (nn.MaxPool2d,) if name == "VGG16" else (
+            nn.Conv2d, ScratchReLU, ScratchLeakyReLU, nn.MaxPool2d, nn.AdaptiveAvgPool2d)
+        if isinstance(layer, wanted):
+            label = "End of block" if name == "VGG16" else {
+                "Conv2d": "Convolution", "MaxPool2d": "MaxPooling",
+                "AdaptiveAvgPool2d": "Global Average Pooling"}.get(type(layer).__name__, "Activation")
+            steps.append((f"{label}: {x.shape[1]} maps of {x.shape[2]} × {x.shape[3]}", x[0].clone()))
+    return steps
+
+def draw(a):
+    if a.ndim == 3 and a.shape[1] > 1:
+        return px.imshow(a[:16].numpy(), facet_col=0, facet_col_wrap=4,
+                         color_continuous_scale="cividis", height=620)
+    v = a.flatten().numpy()
+    if len(v) > 1000:
+        side = 96
+        return px.imshow(v.reshape(-1, side), color_continuous_scale="cividis")
+    return px.bar(y=v, labels={"x": "neuron / channel", "y": "activation"},
+                  color_discrete_sequence=["#d4af37"])
 
 def inside():
     st.title("See inside a model")
     if state.current is None:
         st.info("First choose an image on the Compare page.")
         return
-    crop = state.current[1]
+    image = state.current[2]
     name = st.radio("Model", list(models), horizontal=True)
-    pause = st.slider("Seconds between steps", 0.0, 3.0, 1.0, 0.5)
-    if not st.button("▶ Play", type="primary"):
-        st.image(crop, width=200)
-        return
-    model, bar = models[name], st.progress(0.0)
-
-    def show(title, picture, width=400):
-        st.subheader(title)
-        st.image(picture, width=width)
-        time.sleep(pause)
-
-    show("Your image", crop, 200)
-    x = to_tensor(crop)
-    show("Padded to a square and resized to 64 × 64", square(crop), 256)
-    with torch.inference_mode():
-        if name == "MLP":
-            layers = list(model.network)
-            z, n = layers[0](x), 0
-            show(f"Flattened into a list of {z.shape[1]:,} numbers", strip(z[0]), 512)
-            for i, layer in enumerate(layers[1:], 1):
-                z = layer(z)
-                bar.progress(i / (len(layers) - 1))
-                if isinstance(layer, ScratchReLU):
-                    n += 1
-                    show(f"Hidden layer {n}: {z.shape[1]} neurons (brighter is stronger)",
-                         strip(z[0], 32), 256)
-        else:
-            if name == "VGG16":
-                x = (x - model.imagenet_mean) / model.imagenet_std
-            z, n = x, 0
-            total = sum(isinstance(m, torch.nn.MaxPool2d) for m in model.features)
-            for layer in model.features:
-                z = layer(z)
-                if isinstance(layer, torch.nn.MaxPool2d):
-                    n += 1
-                    bar.progress(n / total)
-                    c, h, w = z.shape[1:]
-                    show(f"Block {n}: {c} feature maps of {h} × {w} (first 16)", grid(z[0]))
-    bar.progress(1.0)
-    probs = predict(model, crop)
-    st.subheader(f"Answer: {classes[probs.argmax()]}")
+    steps = trace(name, models[name], image)
+    st.image(square(image).resize((192, 192), Image.Resampling.NEAREST), caption="Model input")
+    i = st.slider("Layer step", 1, len(steps), 1)
+    play = st.button("▶ Play all steps")
     holder = st.empty()
-    top = probs.argsort()[::-1][:3]
-    for step in range(1, 11):
+    for k in (range(len(steps)) if play else [i - 1]):
         with holder.container():
-            for i in top:
-                st.progress(float(probs[i]) * step / 10, text=f"{classes[i]}  {probs[i]:.1%}")
-        time.sleep(0.05)
+            st.subheader(f"Step {k + 1}/{len(steps)}. {steps[k][0]}")
+            st.plotly_chart(draw(steps[k][1]), use_container_width=True, key=f"{name}{k}")
+        if play:
+            time.sleep(1.2)
+    st.subheader("Classification")
+    p = predict(models[name], image)
+    st.plotly_chart(px.bar(x=classes, y=100 * p, labels={"x": "sign", "y": "confidence (%)"},
+                           color_discrete_sequence=["#d4af37"]), use_container_width=True)
+    st.caption("Maps show what is computed (first 16 per layer); they are not the model's reasoning.")
 
 def history():
     st.title("History of this visit")
-    results = list(state.history.values())
-    if not results:
-        st.info("Predict an image with a known true sign and it will appear here.")
-    else:
-        n = np.arange(1, len(results) + 1)
-        running = pd.DataFrame(
-            {m: 100 * np.cumsum([r[m][0] == r["truth"] for r in results]) / n for m in models},
-            index=pd.Index(n, name="Images tried"))
-        st.subheader(f"Running accuracy on the {len(results)} images you tried (%)")
-        st.line_chart(running)
-        st.subheader("Confidence in each answer (%)")
-        st.line_chart(pd.DataFrame(
-            {m: [100 * r[m][1] for r in results] for m in models}, index=running.index))
-        agree = sum(len({r[m][0] for m in models}) == 1 for r in results)
-        st.write(f"The three models gave the same answer on {agree} of {len(results)} images.")
-        st.button("Clear history", on_click=state.history.clear)
-    st.subheader("Official scores on the whole test set")
-    scores = json.loads((HERE / "scores.json").read_text())
-    st.bar_chart(pd.DataFrame(scores).T, stack=False)
-    st.dataframe(pd.DataFrame(scores).T.round(2))
+    items = list(state.history.values())
+    if not items:
+        st.info("Analyse an image on the Compare page first.")
+        return
+    st.metric("Images analysed", len(items))
+    rows = []
+    for n, r in enumerate(items, 1):
+        row = {"#": n, "True sign": r["truth"] or "Unknown"}
+        for m in models:
+            row[m], row[f"{m} confidence (%)"] = r[m][0], round(100 * r[m][1], 1)
+        rows.append(row)
+    st.dataframe(pd.DataFrame(rows), hide_index=True)
+    st.image([r["image"] for r in items], width=70)
+    known = [r for r in items if r["truth"]]
+    if known:
+        n = np.arange(1, len(known) + 1)
+        acc = pd.DataFrame({m: 100 * np.cumsum([r[m][0] == r["truth"] for r in known]) / n
+                            for m in models}, index=n)
+        st.plotly_chart(px.line(acc, markers=True, title="Session accuracy (not the official test score)",
+                                labels={"index": "images with a known sign", "value": "%"}),
+                        use_container_width=True)
+    st.button("Reset history", on_click=state.history.clear)
 
-st.navigation([st.Page(compare, title="Compare"), st.Page(inside, title="See inside"),
-               st.Page(history, title="History")]).run()
-st.sidebar.caption("Images: Egyptian Hieroglyphs dataset, "
-                   "kaggle.com/datasets/alexandrepetit881234/egyptian-hieroglyphs")
+def results():
+    st.title("Scientific results")
+    truth, preds = list(examples["sign"]), test_predictions()
+    table = pd.DataFrame([{
+        "Model": n,
+        "Test accuracy (%)": round(100 * accuracy_score(truth, y), 2),
+        "Macro F1 (%)": round(100 * f1_score(truth, y, average="macro"), 2),
+        "Correct": f"{sum(a == b for a, b in zip(truth, y))}/{len(truth)}",
+        "Parameters": f"{sum(p.numel() for p in models[n].parameters()):,}"}
+        for n, y in preds.items()])
+    st.caption(f"Computed by the selected models on the {len(truth)} test images.")
+    st.dataframe(table, hide_index=True)
+    st.plotly_chart(px.bar(table, x="Model", y=["Test accuracy (%)", "Macro F1 (%)"], barmode="group"),
+                    use_container_width=True)
+    name = st.radio("Confusion matrix", list(models), horizontal=True)
+    cm = confusion_matrix(truth, preds[name], labels=classes)
+    st.plotly_chart(px.imshow(cm, x=classes, y=classes, text_auto=True, height=700,
+                              labels={"x": "Predicted", "y": "True"},
+                              color_continuous_scale="cividis"), use_container_width=True)
+
+PAGES = [st.Page(home, title="Home", default=True), st.Page(compare, title="Compare"),
+         st.Page(inside, title="See Inside"), st.Page(history, title="History"),
+         st.Page(results, title="Results")]
+st.navigation(PAGES, position="top").run()
+st.caption("Images: Egyptian Hieroglyphs dataset, "
+           "kaggle.com/datasets/alexandrepetit881234/egyptian-hieroglyphs")
