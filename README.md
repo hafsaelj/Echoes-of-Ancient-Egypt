@@ -1,39 +1,52 @@
-# Echoes-of-Ancient-Egypt
+# Echoes of Ancient Egypt
 
-This project aims to classify Egyptian hieroglyphs, contributing to historical research and helping people unfamiliar with this ancient writing system identify its symbols. We will compare an MLP baseline, a CNN, and pretrained VGG16 using transfer learning. Through this project, we also hope to gain a deeper understanding of how AI models learn, process images, and make predictions.
+**Live app:** https://pharaoh-glyphs.streamlit.app
 
-# The raw dataset
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/hafsaelj/Echoes-of-Ancient-Egypt/blob/main/Echoes_of_Ancient_Egypt.ipynb)
 
-## egyptian heiroglyphics > 2023-05-20 12:17pm
+This project aims to classify Egyptian hieroglyphs, contributing to historical research and helping people unfamiliar with this ancient writing system identify its symbols. We compare an MLP, a CNN, and VGG16 (from scratch and with transfer learning). Through this project, we also hope to gain a deeper understanding of how AI models learn, process images, and make predictions.
 
-https://universe.roboflow.com/cv-project-j10ka/egyptian-heiroglyphics
-Provided by a Roboflow user
-License: CC BY 4.0
+## Results (143 test images, 24 classes)
 
-## roboflow
+| Selected model | Test accuracy | Macro F1 |
+|---|---|---|
+| MLP | 73.43 % | 72.73 % |
+| CNN | 98.60 % | 98.64 % |
+| VGG16 (transfer learning) | 98.60 % | 98.38 % |
 
-egyptian heiroglyphics - v2 2023-05-20 12:17pm
+## How to run the notebook
 
-This dataset was exported via roboflow.com on August 3, 2023 at 7:58 AM GMT
+**Google Colab**
+1. Open the notebook with the button above.
+2. Runtime > Change runtime type > T4 GPU.
+3. Run all, and allow Google Drive access (used to save the outputs).
 
-Roboflow is an end-to-end computer vision platform that helps you
-* collaborate with your team on computer vision projects
-* collect & organize images
-* understand and search unstructured image data
-* annotate, and create datasets
-* export, train, and deploy computer vision models
-* use active learning to improve your dataset over time
+**Local machine**
+```bash
+pip install -r requirements.txt
+jupyter notebook Echoes_of_Ancient_Egypt.ipynb
+```
+A GPU is used if available, otherwise the CPU. If no local data is found, the dataset is downloaded from Kaggle.
 
-For state of the art Computer Vision training notebooks you can use with this dataset,
-visit https://github.com/roboflow/notebooks
+## How to run the web app
 
-To find over 100k other datasets and pre-trained models, visit https://universe.roboflow.com
+Online: open the live app. If it is asleep, click "Yes, get this app back up!".
 
-The dataset includes 3890 images.
-Shapes are annotated in Tensorflow Object Detection format.
+Locally, from the project folder:
+```bash
+pip install -r hieroglyph_app/requirements.txt
+streamlit run hieroglyph_app/app.py
+```
 
-The following pre-processing was applied to each image:
-* Auto-orientation of pixel data (with EXIF-orientation stripping)
-* Resize to 640x640 (Stretch)
+See [documentation.md](documentation.md) for the folders and files.
 
-No image augmentation techniques were applied.
+## Dataset
+
+- Kaggle copy used by the notebook: https://www.kaggle.com/datasets/alexandrepetit881234/egyptian-hieroglyphs
+- Original: "egyptian heiroglyphics" (v2, 2023-05-20), provided by a Roboflow user, https://universe.roboflow.com/cv-project-j10ka/egyptian-heiroglyphics
+- License: CC BY 4.0
+- 3890 images, auto-oriented and resized to 640×640 (stretch), with bounding-box annotations.
+
+We cropped the symbols, kept 24 classes (982 crops) and made our own train/validation/test split. The app shows crops from our test set.
+
+The app's home banner was generated with AI.
