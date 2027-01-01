@@ -3,3 +3,4 @@ archive.zip
 *.csv
 echoes_egypt_outputs/
 !hieroglyph_app/examples/examples.csv
+__pycache__/
